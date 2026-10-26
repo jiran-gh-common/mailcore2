@@ -199,9 +199,238 @@ void AbstractPart::setAttachment(bool attachment)
     mAttachment = attachment;
 }
 
+// RFC 2231 parameter value continuations / extended values.
+// See https://tools.ietf.org/html/rfc2231
+
+struct RFC2231Segment {
+    int index;          // -1 for the single extended form "base*"
+    bool extended;      // true when the parameter name ends with '*' (percent-encoded)
+    const char * value;
+};
+
+static int compareRFC2231Segments(const void * a, const void * b)
+{
+    const struct RFC2231Segment * sa = (const struct RFC2231Segment *) a;
+    const struct RFC2231Segment * sb = (const struct RFC2231Segment *) b;
+    if (sa->index < sb->index)
+        return -1;
+    if (sa->index > sb->index)
+        return 1;
+    return 0;
+}
+
+// Parses "base*", "base*N" or "base*N*" (case-insensitive).
+// Returns false when paramName is not an RFC 2231 form of baseName.
+static bool parseRFC2231ParamName(const char * paramName, const char * baseName,
+    int * pIndex, bool * pExtended)
+{
+    size_t baseLen = strlen(baseName);
+    if (paramName == NULL || strncasecmp(paramName, baseName, baseLen) != 0)
+        return false;
+    const char * p = paramName + baseLen;
+    if (* p != '*')
+        return false;
+    p ++;
+    if (* p == '\0') {
+        * pIndex = -1;
+        * pExtended = true;
+        return true;
+    }
+    if (* p < '0' || * p > '9')
+        return false;
+    int index = 0;
+    while (* p >= '0' && * p <= '9') {
+        if (index > 100000)
+            return false;
+        index = index * 10 + (* p - '0');
+        p ++;
+    }
+    bool extended = false;
+    if (* p == '*') {
+        extended = true;
+        p ++;
+    }
+    if (* p != '\0')
+        return false;
+    * pIndex = index;
+    * pExtended = extended;
+    return true;
+}
+
+static int hexValue(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+// Appends value to data, decoding %XX sequences. Malformed sequences are kept as is.
+static void appendPercentDecoded(Data * data, const char * value)
+{
+    const char * p = value;
+    while (* p != '\0') {
+        if (* p == '%') {
+            int hi = hexValue(p[1]);
+            int lo = (hi >= 0) ? hexValue(p[2]) : -1;
+            if (hi >= 0 && lo >= 0) {
+                char c = (char) ((hi << 4) | lo);
+                data->appendBytes(&c, 1);
+                p += 3;
+                continue;
+            }
+        }
+        data->appendBytes(p, 1);
+        p ++;
+    }
+}
+
+static bool isValidUTF8(Data * data)
+{
+    const unsigned char * p = (const unsigned char *) data->bytes();
+    unsigned int length = data->length();
+    unsigned int i = 0;
+    while (i < length) {
+        unsigned char c = p[i];
+        unsigned int extra;
+        if (c < 0x80)
+            extra = 0;
+        else if (c >= 0xC2 && c <= 0xDF)
+            extra = 1;
+        else if (c >= 0xE0 && c <= 0xEF)
+            extra = 2;
+        else if (c >= 0xF0 && c <= 0xF4)
+            extra = 3;
+        else
+            return false;
+        if (i + extra >= length)
+            return false;
+        for(unsigned int k = 1 ; k <= extra ; k ++) {
+            if ((p[i + k] & 0xC0) != 0x80)
+                return false;
+        }
+        i += extra + 1;
+    }
+    return true;
+}
+
+static bool isUTF8Charset(const char * charset)
+{
+    return (strcasecmp(charset, "utf-8") == 0) || (strcasecmp(charset, "utf8") == 0);
+}
+
+// Decodes the RFC 2231 form of parameter baseName ("filename" or "name") found in params.
+// Returns NULL when no RFC 2231 form (base*, base*N, base*N*) is present.
+static String * decodeRFC2231Parameter(struct mailimap_body_fld_param * params, const char * baseName)
+{
+    if (params == NULL || params->pa_list == NULL)
+        return NULL;
+
+    unsigned int count = 0;
+    for(clistiter * cur = clist_begin(params->pa_list) ; cur != NULL ; cur = clist_next(cur)) {
+        count ++;
+    }
+    if (count == 0)
+        return NULL;
+
+    struct RFC2231Segment * segments = (struct RFC2231Segment *) malloc(sizeof(* segments) * count);
+    unsigned int segmentCount = 0;
+    int singleIndex = -1;
+    for(clistiter * cur = clist_begin(params->pa_list) ; cur != NULL ; cur = clist_next(cur)) {
+        struct mailimap_single_body_fld_param * imap_param;
+        imap_param = (struct mailimap_single_body_fld_param *) clist_content(cur);
+        if (imap_param->pa_value == NULL)
+            continue;
+        int index;
+        bool extended;
+        if (!parseRFC2231ParamName(imap_param->pa_name, baseName, &index, &extended))
+            continue;
+        if (index == -1) {
+            if (singleIndex == -1) {
+                singleIndex = (int) segmentCount;
+            }
+            else {
+                continue;
+            }
+        }
+        segments[segmentCount].index = index;
+        segments[segmentCount].extended = extended;
+        segments[segmentCount].value = imap_param->pa_value;
+        segmentCount ++;
+    }
+
+    if (segmentCount == 0) {
+        free(segments);
+        return NULL;
+    }
+
+    if (singleIndex != -1) {
+        // "base*" carries the whole value: ignore any continuation.
+        segments[0] = segments[singleIndex];
+        segmentCount = 1;
+    }
+    else {
+        // Don't rely on the order of the list: sort by section number.
+        qsort(segments, segmentCount, sizeof(* segments), compareRFC2231Segments);
+    }
+
+    Data * decoded = Data::data();
+    String * raw = String::string();
+    char * charset = NULL;
+    for(unsigned int i = 0 ; i < segmentCount ; i ++) {
+        const char * value = segments[i].value;
+        raw->appendUTF8Characters(value);
+        if (!segments[i].extended) {
+            decoded->appendBytes(value, (unsigned int) strlen(value));
+            continue;
+        }
+        if (i == 0 && segments[i].index <= 0) {
+            // First section: charset'language'encoded-value
+            const char * firstQuote = strchr(value, '\'');
+            const char * secondQuote = (firstQuote != NULL) ? strchr(firstQuote + 1, '\'') : NULL;
+            if (secondQuote != NULL) {
+                if (firstQuote > value) {
+                    charset = strndup(value, (size_t) (firstQuote - value));
+                }
+                value = secondQuote + 1;
+            }
+        }
+        appendPercentDecoded(decoded, value);
+    }
+    free(segments);
+
+    // MailCore converts UTF-8 leniently (invalid bytes are dropped), so UTF-8 is validated first
+    // to be able to fall back to the raw value.
+    String * result = NULL;
+    if (charset != NULL) {
+        if (!isUTF8Charset(charset)) {
+            result = decoded->stringWithCharset(charset);
+        }
+        free(charset);
+    }
+    if (result == NULL && isValidUTF8(decoded)) {
+        result = decoded->stringWithCharset("utf-8");
+    }
+    if (result == NULL) {
+        result = raw;
+    }
+    return result;
+}
+
 void AbstractPart::importIMAPFields(struct mailimap_body_fields * fields,
     struct mailimap_body_ext_1part * extension)
 {
+    // Filename priority: Content-Disposition filename* (RFC 2231) > Content-Disposition filename (RFC 2047)
+    // > Content-Type name* (RFC 2231) > Content-Type name (RFC 2047).
+    // Previously only the plain "filename"/"name" were used and RFC 2231 forms were dropped.
+    const char * contentTypeName = NULL;
+    String * contentTypeExtName = NULL;
+    String * dispositionFilename = NULL;
+    String * dispositionExtFilename = NULL;
+
     if (fields->bd_parameter != NULL) {
         clistiter * cur;
         
@@ -212,7 +441,7 @@ void AbstractPart::importIMAPFields(struct mailimap_body_fields * fields,
             imap_param = (struct mailimap_single_body_fld_param *) clist_content(cur);
             
             if (strcasecmp(imap_param->pa_name, "name") == 0) {
-                setFilename(String::stringByDecodingMIMEHeaderValue(imap_param->pa_value));
+                contentTypeName = imap_param->pa_value;
             }
             else if (strcasecmp(imap_param->pa_name, "charset") == 0) {
                 setCharset(String::stringByDecodingMIMEHeaderValue(imap_param->pa_value));
@@ -222,6 +451,8 @@ void AbstractPart::importIMAPFields(struct mailimap_body_fields * fields,
                     String::stringByDecodingMIMEHeaderValue(imap_param->pa_value));
             }
         }
+        // name*, name*N(*) stay in the content type parameters above (the app reads "NAME*").
+        contentTypeExtName = decodeRFC2231Parameter(fields->bd_parameter, "name");
     }
     if (fields->bd_id != NULL) {
         char * contentid;
@@ -262,16 +493,35 @@ void AbstractPart::importIMAPFields(struct mailimap_body_fields * fields,
                     if (strcasecmp(imap_param->pa_name, "filename") == 0) {
                         String * filename = String::stringByDecodingMIMEHeaderValue(imap_param->pa_value);
                         if (filename != NULL && filename->length() > 0) {
-                            setFilename(filename);
+                            dispositionFilename = filename;
                         }
                     }
                 }
+                dispositionExtFilename = decodeRFC2231Parameter(extension->bd_disposition->dsp_attributes, "filename");
             }
         }
         
         if (extension->bd_loc != NULL) {
             setContentLocation(String::stringWithUTF8Characters(extension->bd_loc));
         }
+    }
+
+    String * filename = NULL;
+    if (dispositionExtFilename != NULL && dispositionExtFilename->length() > 0) {
+        filename = dispositionExtFilename;
+    }
+    else if (dispositionFilename != NULL) {
+        filename = dispositionFilename;
+    }
+    else if (contentTypeExtName != NULL && contentTypeExtName->length() > 0) {
+        filename = contentTypeExtName;
+    }
+    else if (contentTypeName != NULL) {
+        // Same as before: a plain "name" is applied even when it decodes to an empty string.
+        filename = String::stringByDecodingMIMEHeaderValue(contentTypeName);
+    }
+    if (filename != NULL) {
+        setFilename(filename);
     }
 }
 
