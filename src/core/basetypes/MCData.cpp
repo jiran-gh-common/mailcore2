@@ -214,8 +214,13 @@ static String * normalizeCharset(String * charset)
     (charset->caseInsensitiveCompare(MCSTR("iso-2022-jp-2")) == 0)) {
         charset = MCSTR("iso-2022-jp-2");
     }
-    else if (charset->caseInsensitiveCompare(MCSTR("ks_c_5601-1987")) == 0) {
-        charset = MCSTR("euckr");
+    else if ((charset->caseInsensitiveCompare(MCSTR("ks_c_5601-1987")) == 0) ||
+    (charset->caseInsensitiveCompare(MCSTR("ks_c_5601")) == 0) ||
+    (charset->caseInsensitiveCompare(MCSTR("euc-kr")) == 0) ||
+    (charset->caseInsensitiveCompare(MCSTR("euckr")) == 0) ||
+    (charset->caseInsensitiveCompare(MCSTR("x-euc-kr")) == 0)) {
+        // 한국어 메일은 선언과 무관하게 CP949 확장 완성형(똠·햏 등)을 쓰는 경우가 많아, 상위집합 CP949 로 변환한다.
+        charset = MCSTR("cp949");
     }
     else if ((charset->caseInsensitiveCompare(MCSTR("iso-8859-8-i")) == 0) ||
     (charset->caseInsensitiveCompare(MCSTR("iso-8859-8-e")) == 0)) {
@@ -312,7 +317,7 @@ static bool isHintCharsetValid(String * hintCharset)
         else if (hintCharset->isEqual(MCSTR("koi8-r"))) {
             return true;
         }
-        else if (hintCharset->isEqual(MCSTR("euc-kr"))) {
+        else if (hintCharset->isEqual(MCSTR("cp949"))) {
             return true;
         }
         else if (hintCharset->isEqual(MCSTR("windows-1256"))) {
@@ -785,7 +790,15 @@ static int lepMixedConv(const char * tocode, const char * fromcode,
                         char * result, size_t * result_len)
 {
     int r;
-    
+
+    // libetpan get_valid_charset 은 ks_c_5601-1987 을 euckr 로 바꿔 넘긴다. 한국어는 상위집합 CP949 로 변환해
+    // 확장 완성형(똠·햏 등)이 '?' 로 깨지지 않게 한다. (헤더 RFC 2047 디코드 경로)
+    if ((strcasecmp(fromcode, "euckr") == 0) || (strcasecmp(fromcode, "euc-kr") == 0) ||
+        (strcasecmp(fromcode, "x-euc-kr") == 0) || (strcasecmp(fromcode, "ks_c_5601-1987") == 0) ||
+        (strcasecmp(fromcode, "ks_c_5601") == 0)) {
+        fromcode = "CP949";
+    }
+
     if (strcasecmp(fromcode, "iso-2022-jp-2") == 0) {
         r = lepCFConv(tocode, fromcode, str, length,
                       result, result_len);
